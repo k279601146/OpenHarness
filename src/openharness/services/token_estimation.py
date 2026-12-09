@@ -10,8 +10,10 @@ from typing import Any
 log = logging.getLogger(__name__)
 
 DEFAULT_IMAGE_TOKEN_ESTIMATE = 1_600
+DEFAULT_VIDEO_TOKEN_ESTIMATE = 4_096
 MIN_IMAGE_TOKEN_ESTIMATE = 64
 MAX_IMAGE_TOKEN_ESTIMATE = 16_000
+MAX_VIDEO_TOKEN_ESTIMATE = 64_000
 
 
 def _read_image_token_override() -> int | None:
@@ -57,6 +59,17 @@ def estimate_image_tokens(block: Any = None, *, default_tokens: int = DEFAULT_IM
     if isinstance(data, str) and data:
         scaled = max(default_tokens, len(data) // 240)
         return min(MAX_IMAGE_TOKEN_ESTIMATE, scaled)
+    return max(MIN_IMAGE_TOKEN_ESTIMATE, default_tokens)
+
+
+def estimate_video_tokens(block: Any = None, *, default_tokens: int = DEFAULT_VIDEO_TOKEN_ESTIMATE) -> int:
+    """Estimate token cost for a single inline video block."""
+    if block is None:
+        return max(MIN_IMAGE_TOKEN_ESTIMATE, default_tokens)
+    data = getattr(block, "data", None)
+    if isinstance(data, str) and data:
+        scaled = max(default_tokens, len(data) // 240)
+        return min(MAX_VIDEO_TOKEN_ESTIMATE, scaled)
     return max(MIN_IMAGE_TOKEN_ESTIMATE, default_tokens)
 
 

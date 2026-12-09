@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ from openharness.engine.messages import (
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
+    VideoBlock,
     sanitize_conversation_messages,
 )
 from openharness.engine.stream_events import CompactProgressEvent
@@ -41,7 +43,11 @@ from openharness.services.tool_outputs import (
     is_microcompactable_tool_result,
     prune_tool_result_text,
 )
-from openharness.services.token_estimation import estimate_image_tokens, estimate_tokens
+from openharness.services.token_estimation import (
+    estimate_image_tokens,
+    estimate_tokens,
+    estimate_video_tokens,
+)
 
 log = logging.getLogger(__name__)
 
@@ -66,7 +72,7 @@ TIME_BASED_MC_CLEARED_MESSAGE = "[Old tool result content cleared]"
 AUTOCOMPACT_BUFFER_TOKENS = 13_000
 MAX_OUTPUT_TOKENS_FOR_SUMMARY = 20_000
 MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3
-COMPACT_TIMEOUT_SECONDS = 25
+COMPACT_TIMEOUT_SECONDS = 90
 MAX_COMPACT_STREAMING_RETRIES = 2
 MAX_PTL_RETRIES = 3
 SESSION_MEMORY_KEEP_RECENT = 12
@@ -87,7 +93,7 @@ TOKEN_ESTIMATION_PADDING = 4 / 3
 _DEFAULT_VISION_IMAGE_TOKEN_ESTIMATE = 3_072
 
 # Default context windows per model family
-_DEFAULT_CONTEXT_WINDOW = 200_000
+_DEFAULT_CONTEXT_WINDOW = 128_000
 PTL_RETRY_MARKER = "[earlier conversation truncated for compaction retry]"
 ERROR_MESSAGE_INCOMPLETE_RESPONSE = "Compaction interrupted before a complete summary was returned."
 
@@ -129,11 +135,17 @@ def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
     total = 0
     default_image_tokens = _vision_token_budget_per_image()
     for msg in messages:
+        reasoning = getattr(msg, "_reasoning", None)
+        if isinstance(reasoning, str) and reasoning:
+            total += estimate_tokens(reasoning)
         for block in msg.content:
             if isinstance(block, TextBlock):
                 total += estimate_tokens(block.text)
             elif isinstance(block, ToolResultBlock):
                 total += estimate_tokens(block.content)
+                for extra in getattr(block, "additional_contexts", ()) or ():
+                    if isinstance(extra, str) and extra:
+                        total += estimate_tokens(extra)
                 if block.images:
                     total += sum(
                         estimate_image_tokens(img, default_tokens=default_image_tokens)
@@ -144,7 +156,50 @@ def estimate_message_tokens(messages: list[ConversationMessage]) -> int:
                 total += estimate_tokens(str(block.input))
             elif isinstance(block, ImageBlock):
                 total += estimate_image_tokens(block, default_tokens=default_image_tokens)
+            elif isinstance(block, VideoBlock):
+                total += estimate_video_tokens(block)
     return int(total * TOKEN_ESTIMATION_PADDING)
+
+
+def estimate_system_prompt_tokens(system_prompt: Any) -> int:
+    """Estimate token overhead for string or block-list system prompts."""
+    if not system_prompt:
+        return 0
+    if isinstance(system_prompt, str):
+        return estimate_tokens(system_prompt)
+    if isinstance(system_prompt, dict):
+        return estimate_tokens(str(system_prompt.get("text") or system_prompt.get("content") or ""))
+    if isinstance(system_prompt, list):
+        total = 0
+        for item in system_prompt:
+            if isinstance(item, str):
+                total += estimate_tokens(item)
+            elif isinstance(item, dict):
+                total += estimate_tokens(str(item.get("text") or item.get("content") or ""))
+        return total
+    return estimate_tokens(str(system_prompt))
+
+
+def estimate_tool_schemas_tokens(tools: list[dict[str, Any]] | None) -> int:
+    """Estimate token overhead for declared tool schemas."""
+    if not tools:
+        return 0
+    try:
+        serialized = json.dumps(tools, ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception:
+        serialized = str(tools)
+    return estimate_tokens(serialized)
+
+
+def estimate_request_tokens(
+    messages: list[ConversationMessage],
+    *,
+    system_prompt: Any = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Estimate total request input tokens including system prompt and tool schemas."""
+    overhead = estimate_system_prompt_tokens(system_prompt) + estimate_tool_schemas_tokens(tools)
+    return estimate_message_tokens(messages) + int(overhead * TOKEN_ESTIMATION_PADDING)
 
 
 def estimate_conversation_tokens(messages: list[ConversationMessage]) -> int:
@@ -359,18 +414,36 @@ def try_context_collapse(
 def truncate_head_for_ptl_retry(
     messages: list[ConversationMessage],
 ) -> list[ConversationMessage] | None:
-    """Drop the oldest prompt rounds when the compact request itself is too large."""
+    """Drop the oldest prompt rounds (or oldest steps in a single round) when the compact request is too large."""
     groups = _group_messages_by_prompt_round(messages)
-    if len(groups) < 2:
+    if len(groups) >= 2:
+        drop_count = max(1, len(groups) // 5)
+        drop_count = min(drop_count, len(groups) - 1)
+        retained = [message for group in groups[drop_count:] for message in group]
+    elif len(messages) > 2:
+        # Single long prompt round with many tool turns: drop at least ~25% (min 2 messages) while keeping tool pairs valid.
+        drop_target = max(2, len(messages) // 4)
+        keep_count = max(2, len(messages) - drop_target)
+        _, retained = _split_preserving_tool_pairs(messages, preserve_recent=keep_count)
+        while (
+            retained
+            and retained[0].role == "assistant"
+            and len(retained) + 1 >= len(messages)
+            and keep_count > 2
+        ):
+            keep_count -= 1
+            _, retained = _split_preserving_tool_pairs(messages, preserve_recent=keep_count)
+        if len(retained) >= len(messages):
+            retained = sanitize_conversation_messages(list(messages[drop_target:]))
+    else:
         return None
 
-    drop_count = max(1, len(groups) // 5)
-    drop_count = min(drop_count, len(groups) - 1)
-    retained = [message for group in groups[drop_count:] for message in group]
     if not retained:
         return None
     if retained[0].role == "assistant":
-        return [ConversationMessage.from_user_text(PTL_RETRY_MARKER), *retained]
+        retained = [ConversationMessage.from_user_text(PTL_RETRY_MARKER), *retained]
+    if len(retained) >= len(messages) and estimate_message_tokens(retained) >= estimate_message_tokens(messages):
+        return None
     return retained
 
 
@@ -998,12 +1071,15 @@ def try_session_memory_compaction(
     preserve_recent: int = SESSION_MEMORY_KEEP_RECENT,
     trigger: CompactTrigger = "auto",
     metadata: dict[str, Any] | None = None,
+    require_file_memory: bool = False,
 ) -> CompactionResult | None:
     """Cheap deterministic compaction for long chats before full LLM compaction."""
     if len(messages) <= preserve_recent + 4:
         return None
     older, newer = _split_preserving_tool_pairs(messages, preserve_recent=preserve_recent)
     file_summary_message = _build_file_session_memory_message(metadata)
+    if require_file_memory and file_summary_message is None:
+        return None
     summary_message = file_summary_message or _build_session_memory_message(older)
     if summary_message is None:
         return None
@@ -1147,13 +1223,14 @@ def get_context_window(model: str, *, context_window_tokens: int | None = None) 
     if context_window_tokens is not None and context_window_tokens > 0:
         return int(context_window_tokens)
     m = model.lower()
-    if "opus" in m:
+    if "claude" in m or "opus" in m or "sonnet" in m or "haiku" in m:
         return 200_000
-    if "sonnet" in m:
-        return 200_000
-    if "haiku" in m:
-        return 200_000
-    # Kimi / other providers — be conservative
+    if "gemini" in m:
+        return 1_000_000
+    if "kimi" in m or "moonshot" in m:
+        return 131_072
+    if any(family in m for family in ("deepseek", "gpt-4o", "gpt-5", "o1", "o3", "o4", "sensenova")):
+        return 128_000
     return _DEFAULT_CONTEXT_WINDOW
 
 
@@ -1169,7 +1246,7 @@ def get_autocompact_threshold(
     context_window = get_context_window(model, context_window_tokens=context_window_tokens)
     reserved = min(MAX_OUTPUT_TOKENS_FOR_SUMMARY, 20_000)
     effective = context_window - reserved
-    return effective - AUTOCOMPACT_BUFFER_TOKENS
+    return max(1, effective - AUTOCOMPACT_BUFFER_TOKENS)
 
 
 def should_autocompact(
@@ -1179,11 +1256,17 @@ def should_autocompact(
     *,
     context_window_tokens: int | None = None,
     auto_compact_threshold_tokens: int | None = None,
+    system_prompt: Any = None,
+    tools: list[dict[str, Any]] | None = None,
 ) -> bool:
     """Return True when the conversation should be auto-compacted."""
     if state.consecutive_failures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES:
         return False
-    token_count = estimate_message_tokens(messages)
+    token_count = estimate_request_tokens(
+        messages,
+        system_prompt=system_prompt,
+        tools=tools,
+    )
     threshold = get_autocompact_threshold(
         model,
         context_window_tokens=context_window_tokens,
@@ -1210,6 +1293,9 @@ async def compact_conversation(
     emit_hooks_start: bool = True,
     hook_executor: HookExecutor | None = None,
     carryover_metadata: dict[str, Any] | None = None,
+    max_output_tokens: int | None = None,
+    context_window_tokens: int | None = None,
+    timeout_seconds: float | None = None,
 ) -> CompactionResult:
     """Compact messages by calling the LLM to produce a summary.
 
@@ -1248,6 +1334,14 @@ async def compact_conversation(
 
     # Step 2: split into older (summarize) and newer (preserve)
     older, newer = _split_preserving_tool_pairs(messages, preserve_recent=preserve_recent)
+    older = sanitize_conversation_messages(older)
+    if not older:
+        return _build_passthrough_compaction_result(
+            messages,
+            trigger=trigger,
+            compact_kind="full",
+            metadata={"reason": "no summarizable older messages after preserving tool pairs"},
+        )
 
     # Step 3: build compact request — send older messages + compact prompt
     compact_prompt = get_compact_prompt(custom_instructions)
@@ -1335,6 +1429,17 @@ async def compact_conversation(
     retry_messages = messages_to_summarize
     ptl_retries = 0
 
+    summary_max_tokens = MAX_OUTPUT_TOKENS_FOR_SUMMARY
+    if max_output_tokens is not None and max_output_tokens > 0:
+        summary_max_tokens = min(summary_max_tokens, max(256, int(max_output_tokens)))
+    if context_window_tokens is not None and context_window_tokens > 0:
+        summary_max_tokens = min(summary_max_tokens, max(256, int(context_window_tokens) // 2))
+    effective_timeout = (
+        float(timeout_seconds)
+        if timeout_seconds is not None and timeout_seconds > 0
+        else float(COMPACT_TIMEOUT_SECONDS)
+    )
+
     async def _collect_summary(summary_request_messages: list[ConversationMessage]) -> str:
         collected = ""
         summary_request_messages = _replace_images_with_compaction_placeholders(
@@ -1345,7 +1450,7 @@ async def compact_conversation(
                 model=model,
                 messages=summary_request_messages,
                 system_prompt=system_prompt or "You are a conversation summarizer.",
-                max_tokens=MAX_OUTPUT_TOKENS_FOR_SUMMARY,
+                max_tokens=summary_max_tokens,
                 tools=[],  # no tools for compact call
             )
         )
@@ -1364,7 +1469,7 @@ async def compact_conversation(
         try:
             summary_text = await asyncio.wait_for(
                 _collect_summary(retry_messages),
-                timeout=COMPACT_TIMEOUT_SECONDS,
+                timeout=effective_timeout,
             )
             break
         except Exception as exc:
@@ -1458,6 +1563,8 @@ async def compact_conversation(
         suppress_follow_up=suppress_follow_up,
         recent_preserved=len(newer) > 0,
     )
+    if isinstance(carryover_metadata, dict):
+        carryover_metadata["last_compact_summary"] = summary_content
     summary_msg = ConversationMessage.from_user_text(summary_content)
     initial_post_compact_tokens = estimate_message_tokens([summary_msg, *newer])
     if hook_executor is not None:
@@ -1565,6 +1672,7 @@ async def auto_compact_if_needed(
     api_client: Any,
     model: str,
     system_prompt: str | list[dict[str, Any]] = "",
+    tools: list[dict[str, Any]] | None = None,
     state: AutoCompactState,
     preserve_recent: int = 6,
     progress_callback: CompactProgressCallback | None = None,
@@ -1574,6 +1682,7 @@ async def auto_compact_if_needed(
     carryover_metadata: dict[str, Any] | None = None,
     context_window_tokens: int | None = None,
     auto_compact_threshold_tokens: int | None = None,
+    max_output_tokens: int | None = None,
 ) -> tuple[list[ConversationMessage], bool]:
     """Check if auto-compact should fire, and if so, compact.
 
@@ -1588,6 +1697,8 @@ async def auto_compact_if_needed(
         state,
         context_window_tokens=context_window_tokens,
         auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+        system_prompt=system_prompt,
+        tools=tools,
     ):
         return messages, False
 
@@ -1611,12 +1722,18 @@ async def auto_compact_if_needed(
         token_count=estimate_message_tokens(messages),
         details={"tokens_freed": tokens_freed},
     )
-    if tokens_freed > 0 and not should_autocompact(
-        messages,
-        model,
-        state,
-        context_window_tokens=context_window_tokens,
-        auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+    if (
+        not force
+        and tokens_freed > 0
+        and not should_autocompact(
+            messages,
+            model,
+            state,
+            context_window_tokens=context_window_tokens,
+            auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+            system_prompt=system_prompt,
+            tools=tools,
+        )
     ):
         log.info("Microcompact freed ~%d tokens, auto-compact no longer needed", tokens_freed)
         await _emit_progress(
@@ -1657,6 +1774,8 @@ async def auto_compact_if_needed(
             state,
             context_window_tokens=context_window_tokens,
             auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+            system_prompt=system_prompt,
+            tools=tools,
         )
     ):
         log.info(
@@ -1673,8 +1792,10 @@ async def auto_compact_if_needed(
         )
         return messages, True
 
+    collapsed_changed = False
     context_collapsed = try_context_collapse(messages, preserve_recent=preserve_recent)
     if context_collapsed is not None:
+        collapsed_changed = True
         await _emit_progress(
             progress_callback,
             phase="context_collapse_start",
@@ -1710,6 +1831,8 @@ async def auto_compact_if_needed(
             state,
             context_window_tokens=context_window_tokens,
             auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+            system_prompt=system_prompt,
+            tools=tools,
         ):
             return messages, True
 
@@ -1718,41 +1841,66 @@ async def auto_compact_if_needed(
         preserve_recent=max(preserve_recent, SESSION_MEMORY_KEEP_RECENT),
         trigger=trigger,
         metadata=carryover_metadata,
+        require_file_memory=True,
     )
     if session_memory is not None:
-        await _emit_progress(
-            progress_callback,
-            phase="session_memory_start",
-            trigger=trigger,
-            message="Condensing earlier conversation into session memory.",
-            checkpoint="query_session_memory_start",
-            metadata=_record_compact_checkpoint(
-                carryover_metadata,
+        rebuilt_session_memory = build_post_compact_messages(session_memory)
+        session_memory_fits = not should_autocompact(
+            rebuilt_session_memory,
+            model,
+            state,
+            context_window_tokens=context_window_tokens,
+            auto_compact_threshold_tokens=auto_compact_threshold_tokens,
+            system_prompt=system_prompt,
+            tools=tools,
+        )
+        if not force and session_memory_fits:
+            await _emit_progress(
+                progress_callback,
+                phase="session_memory_start",
+                trigger=trigger,
+                message="Condensing earlier conversation into session memory.",
                 checkpoint="query_session_memory_start",
+                metadata=_record_compact_checkpoint(
+                    carryover_metadata,
+                    checkpoint="query_session_memory_start",
+                    trigger=trigger,
+                    message_count=len(messages),
+                    token_count=estimate_message_tokens(messages),
+                ),
+            )
+            await _emit_progress(
+                progress_callback,
+                phase="session_memory_end",
                 trigger=trigger,
-                message_count=len(messages),
-                token_count=estimate_message_tokens(messages),
-            ),
-        )
-        await _emit_progress(
-            progress_callback,
-            phase="session_memory_end",
-            trigger=trigger,
-            message="Session memory condensation complete.",
-            checkpoint="query_session_memory_end",
-            metadata=_record_compact_checkpoint(
-                carryover_metadata,
+                message="Session memory condensation complete.",
                 checkpoint="query_session_memory_end",
-                trigger=trigger,
-                message_count=len(build_post_compact_messages(session_memory)),
-                token_count=estimate_message_tokens(build_post_compact_messages(session_memory)),
-            ),
+                metadata=_record_compact_checkpoint(
+                    carryover_metadata,
+                    checkpoint="query_session_memory_end",
+                    trigger=trigger,
+                    message_count=len(rebuilt_session_memory),
+                    token_count=estimate_message_tokens(rebuilt_session_memory),
+                ),
+            )
+            state.compacted = True
+            state.turn_counter += 1
+            state.turn_id = uuid4().hex
+            state.consecutive_failures = 0
+            return rebuilt_session_memory, True
+
+    effective_preserve = preserve_recent
+    emergency_pruned = 0
+    if force and len(messages) <= effective_preserve:
+        messages, emergency_pruned = prune_tool_results_for_compaction(
+            messages,
+            preserve_recent=1,
+            max_result_tokens=400,
+            max_result_chars=1_600,
+            target_tokens=threshold_tokens,
         )
-        state.compacted = True
-        state.turn_counter += 1
-        state.turn_id = uuid4().hex
-        state.consecutive_failures = 0
-        return build_post_compact_messages(session_memory), True
+        if len(messages) > 2:
+            effective_preserve = max(1, min(effective_preserve, len(messages) // 2))
 
     # Full compact needed
     try:
@@ -1761,13 +1909,20 @@ async def auto_compact_if_needed(
             api_client=api_client,
             model=model,
             system_prompt=system_prompt,
-            preserve_recent=preserve_recent,
+            preserve_recent=effective_preserve,
             suppress_follow_up=True,
             trigger=trigger,
             progress_callback=progress_callback,
             hook_executor=hook_executor,
             carryover_metadata=carryover_metadata,
+            max_output_tokens=max_output_tokens,
+            context_window_tokens=context_window_tokens,
         )
+        if result.compact_metadata.get("reason") in {
+            "conversation already within preserve_recent window",
+            "no summarizable older messages after preserving tool pairs",
+        }:
+            return messages, bool(tokens_freed or prune_saved or collapsed_changed or emergency_pruned)
         state.compacted = True
         state.turn_counter += 1
         state.turn_id = uuid4().hex
@@ -1789,7 +1944,7 @@ async def auto_compact_if_needed(
             MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
             exc,
         )
-        return messages, False
+        return messages, bool(tokens_freed or prune_saved or collapsed_changed or emergency_pruned)
 
 
 # ---------------------------------------------------------------------------

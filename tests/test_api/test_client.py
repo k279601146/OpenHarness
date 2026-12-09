@@ -191,3 +191,19 @@ def test_anthropic_client_refreshes_claude_token_on_request(monkeypatch):
     assert client._client.beta.messages.last_params["system"].startswith(
         "x-anthropic-billing-header: cc_version=2.1.92; cc_entrypoint=cli;\n"
     )
+
+
+def test_merge_consecutive_anthropic_messages_combines_same_role_blocks():
+    from openharness.api.client import _merge_consecutive_anthropic_messages
+
+    merged = _merge_consecutive_anthropic_messages(
+        [
+            {"role": "user", "content": [{"type": "text", "text": "a"}]},
+            {"role": "user", "content": [{"type": "text", "text": "b"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "c"}]},
+            {"role": "user", "content": [{"type": "text", "text": "d"}]},
+        ]
+    )
+    assert len(merged) == 3
+    assert [m["role"] for m in merged] == ["user", "assistant", "user"]
+    assert [b["text"] for b in merged[0]["content"]] == ["a", "b"]

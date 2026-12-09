@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import datetime
 import json
 import os
 import shlex
@@ -16,7 +15,11 @@ from pydantic import BaseModel, Field
 
 from openharness.services.cron import upsert_cron_job, validate_cron_expression, validate_timezone
 from openharness.tools.base import BaseTool, ToolExecutionContext, ToolResult
-from openharness.tools.cron_policy import scheduled_run_cron_block_result
+from openharness.tools.cron_policy import (
+    json_safe,
+    scheduled_run_cron_block_result,
+    scheduled_run_metadata,
+)
 
 
 DEFAULT_TIMEZONE = "Asia/Shanghai"
@@ -51,111 +54,19 @@ def _frequency_from_schedule(schedule: str) -> str:
     return "daily"
 
 
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value.isoformat()
-    if isinstance(value, dict):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, tuple):
-        return [_json_safe(item) for item in value]
-    return value
+def _finalize_saas_scheduled_task(
+    db: Any,
+    thread: Any,
+    task: Any,
+    user_id: int,
+    metadata: dict[str, Any],
+    *,
+    updated: bool,
+) -> ToolResult:
+    from models import AgentEvent
+    from scheduled_task_service import serialize_task
+    from scheduled_tasks import scheduled_task_card_payload
 
-
-def _create_saas_scheduled_task(arguments: "CronCreateToolInput", payload: dict[str, Any], context: ToolExecutionContext) -> ToolResult | None:
-    metadata = context.metadata or {}
-    db = metadata.get("db_session")
-    user_id = metadata.get("user_id")
-    thread_id = metadata.get("thread_id")
-    if db is None or not user_id or not thread_id:
-        return None
-    if arguments.command:
-        return None
-
-    try:
-        from models import AgentEvent, AgentThread, ScheduledTask
-        from scheduled_task_service import apply_context_defaults, execution_skill_ids, next_run_time, normalize_list, serialize_task
-        from scheduled_tasks import scheduled_task_card_payload
-    except Exception as exc:
-        return ToolResult(
-            output=f"Cannot create SaaS scheduled task: scheduled task service is unavailable ({exc}).",
-            is_error=True,
-        )
-
-    thread = db.query(AgentThread).filter(AgentThread.id == str(thread_id), AgentThread.owner_id == int(user_id)).first()
-    if not thread:
-        return ToolResult(output="Cannot create scheduled task: context thread not found.", is_error=True)
-
-    title = str(payload.get("title") or arguments.name or "定时任务").strip()[:120] or "定时任务"
-    prompt = str(payload.get("message") or arguments.message or "").strip()
-    if not prompt:
-        return ToolResult(output="Scheduled task requires message.", is_error=True)
-
-    scheduled_run_id = str(metadata.get("scheduled_run_id") or "")
-    if scheduled_run_id:
-        scheduled_task_id = str(metadata.get("scheduled_task_id") or "")
-        scheduled_task_title = str(metadata.get("scheduled_task_title") or "").strip()
-        scheduled_task_schedule = str(metadata.get("scheduled_task_schedule") or "").strip()
-        existing = None
-        if scheduled_task_id:
-            existing = (
-                db.query(ScheduledTask.id)
-                .filter(
-                    ScheduledTask.id == scheduled_task_id,
-                    ScheduledTask.owner_id == int(user_id),
-                    ScheduledTask.deleted_at.is_(None),
-                )
-                .first()
-            )
-        elif scheduled_task_title and scheduled_task_schedule:
-            existing = (
-                db.query(ScheduledTask.id)
-                .filter(
-                    ScheduledTask.owner_id == int(user_id),
-                    ScheduledTask.title == scheduled_task_title,
-                    ScheduledTask.schedule == scheduled_task_schedule,
-                    ScheduledTask.deleted_at.is_(None),
-                )
-                .first()
-            )
-        same_request = (
-            (scheduled_task_title and title == scheduled_task_title)
-            or (scheduled_task_schedule and arguments.schedule.strip() == scheduled_task_schedule)
-        )
-        if existing or same_request:
-            return ToolResult(
-                output=(
-                    "Cannot create a scheduled task from inside an existing scheduled task run. "
-                    "This run should execute the task content directly instead of creating another schedule."
-                ),
-                is_error=True,
-            )
-
-    task = ScheduledTask(
-        id=str(uuid.uuid4()),
-        owner_id=int(user_id),
-        title=title,
-        prompt=prompt,
-        schedule=arguments.schedule.strip(),
-        frequency=str(payload.get("frequency") or _frequency_from_schedule(arguments.schedule)).strip() or "custom",
-        timezone=arguments.timezone or DEFAULT_TIMEZONE,
-        enabled=arguments.enabled,
-        skip_confirmation=bool(payload.get("skip_confirmation") or payload.get("skipConfirmation") or False),
-        run_mode=str(payload.get("run_mode") or "continue_thread"),
-        model_id=thread.model_id,
-        enabled_skills=execution_skill_ids(thread.enabled_skills),
-        selected_connectors=normalize_list(thread.selected_connectors, limit=8),
-        preferred_image_model=thread.preferred_image_model,
-        preferred_video_model=thread.preferred_video_model,
-        is_model_auto_mode=bool(thread.is_model_auto_mode),
-        context_type="thread",
-        context_thread_id=thread.id,
-        cloud_computer=False,
-    )
-    apply_context_defaults(db, task)
-    task.next_run_at = next_run_time(task.schedule, timezone=task.timezone) if task.enabled else None
-    db.add(task)
     db.flush()
 
     turn_id = str(metadata.get("turn_id") or "")
@@ -185,14 +96,165 @@ def _create_saas_scheduled_task(arguments: "CronCreateToolInput", payload: dict[
     except Exception:
         pass
 
-    serialized = _json_safe(serialize_task(task, runs=[]))
+    serialized = json_safe(serialize_task(task, runs=[]))
+    action = "Updated" if updated else "Created"
+    result_metadata: dict[str, Any] = {
+        "scheduled_task": serialized,
+        "scheduled_task_card": json_safe(card_payload),
+    }
+    if updated:
+        result_metadata["updated"] = True
     return ToolResult(
         output=(
-            f"Created SaaS scheduled task '{task.title}' [{task.schedule}] "
+            f"{action} SaaS scheduled task '{task.title}' [{task.schedule}] "
             f"({'enabled' if task.enabled else 'disabled'}). It is visible in Scheduled Tasks."
         ),
-        metadata={"scheduled_task": serialized, "scheduled_task_card": _json_safe(card_payload)},
+        metadata=result_metadata,
     )
+
+
+def _create_saas_scheduled_task(arguments: "CronCreateToolInput", payload: dict[str, Any], context: ToolExecutionContext) -> ToolResult | None:
+    metadata = context.metadata or {}
+    db = metadata.get("db_session")
+    user_id = metadata.get("user_id")
+    thread_id = metadata.get("thread_id")
+    if db is None or not user_id or not thread_id:
+        return None
+    if arguments.command:
+        return None
+
+    try:
+        from models import AgentThread, ScheduledTask
+        from scheduled_task_service import apply_context_defaults, execution_skill_ids, next_run_time, normalize_list
+    except Exception as exc:
+        return ToolResult(
+            output=f"Cannot create SaaS scheduled task: scheduled task service is unavailable ({exc}).",
+            is_error=True,
+        )
+
+    thread = db.query(AgentThread).filter(AgentThread.id == str(thread_id), AgentThread.owner_id == int(user_id)).first()
+    if not thread:
+        return ToolResult(output="Cannot create scheduled task: context thread not found.", is_error=True)
+
+    title = str(payload.get("title") or arguments.name or "定时任务").strip()[:120] or "定时任务"
+    prompt = str(payload.get("message") or arguments.message or "").strip()
+    if not prompt:
+        return ToolResult(output="Scheduled task requires message.", is_error=True)
+
+    new_schedule = arguments.schedule.strip()
+    new_timezone = arguments.timezone or DEFAULT_TIMEZONE
+    new_frequency = str(payload.get("frequency") or _frequency_from_schedule(new_schedule)).strip() or "custom"
+
+    scheduled = scheduled_run_metadata(metadata)
+    scheduled_run_id = str(scheduled.get("scheduled_run_id") or "")
+    allow_schedule_management = bool(scheduled.get("allow_schedule_management"))
+    if scheduled_run_id and not allow_schedule_management:
+        scheduled_task_id = str(scheduled.get("scheduled_task_id") or "").strip()
+        current_task = None
+        if scheduled_task_id:
+            current_task = (
+                db.query(ScheduledTask)
+                .filter(
+                    ScheduledTask.id == scheduled_task_id,
+                    ScheduledTask.owner_id == int(user_id),
+                    ScheduledTask.deleted_at.is_(None),
+                )
+                .first()
+            )
+        if current_task is None:
+            return ToolResult(
+                output="Cannot update scheduled task: current scheduled task was not found.",
+                is_error=True,
+                metadata={"error_code": "scheduled_run_schedule_management_blocked"},
+            )
+        payload_task_id = str(payload.get("scheduled_task_id") or payload.get("task_id") or "").strip()
+        matches_target = (title == current_task.title) or (payload_task_id == current_task.id)
+        if not matches_target:
+            return ToolResult(
+                output=(
+                    "Cannot create or modify another scheduled task from inside an existing scheduled task run. "
+                    "Only the currently executing scheduled task may be updated."
+                ),
+                is_error=True,
+                metadata={"error_code": "scheduled_run_schedule_management_blocked"},
+            )
+        same_prompt = prompt == (current_task.prompt or "").strip()
+        same_schedule = new_schedule == current_task.schedule
+        same_timezone = new_timezone == current_task.timezone
+        same_enabled = bool(arguments.enabled) == bool(current_task.enabled)
+        if same_prompt and same_schedule and same_timezone and same_enabled:
+            return ToolResult(
+                output=(
+                    "Cannot create a scheduled task from inside an existing scheduled task run. "
+                    "This run should execute the task content directly instead of creating another schedule."
+                ),
+                is_error=True,
+                metadata={"error_code": "scheduled_run_schedule_management_blocked"},
+            )
+        current_task.prompt = prompt
+        current_task.schedule = new_schedule
+        current_task.frequency = new_frequency
+        current_task.timezone = new_timezone
+        current_task.enabled = arguments.enabled
+        current_task.next_run_at = (
+            next_run_time(current_task.schedule, timezone=current_task.timezone)
+            if current_task.enabled
+            else None
+        )
+        return _finalize_saas_scheduled_task(db, thread, current_task, int(user_id), metadata, updated=True)
+
+    candidates = (
+        db.query(ScheduledTask)
+        .filter(
+            ScheduledTask.owner_id == int(user_id),
+            ScheduledTask.title == title,
+            ScheduledTask.deleted_at.is_(None),
+        )
+        .order_by(ScheduledTask.updated_at.desc(), ScheduledTask.created_at.desc())
+        .all()
+    )
+    existing_task = next(
+        (item for item in candidates if item.context_thread_id == thread.id),
+        candidates[0] if candidates else None,
+    )
+    if existing_task is not None:
+        existing_task.prompt = prompt
+        existing_task.schedule = new_schedule
+        existing_task.frequency = new_frequency
+        existing_task.timezone = new_timezone
+        existing_task.enabled = arguments.enabled
+        existing_task.next_run_at = (
+            next_run_time(existing_task.schedule, timezone=existing_task.timezone)
+            if existing_task.enabled
+            else None
+        )
+        return _finalize_saas_scheduled_task(db, thread, existing_task, int(user_id), metadata, updated=True)
+
+    task = ScheduledTask(
+        id=str(uuid.uuid4()),
+        owner_id=int(user_id),
+        title=title,
+        prompt=prompt,
+        schedule=new_schedule,
+        frequency=new_frequency,
+        timezone=new_timezone,
+        enabled=arguments.enabled,
+        skip_confirmation=bool(payload.get("skip_confirmation") or payload.get("skipConfirmation") or False),
+        run_mode=str(payload.get("run_mode") or "continue_thread"),
+        model_id=thread.model_id,
+        enabled_skills=execution_skill_ids(thread.enabled_skills),
+        selected_connectors=normalize_list(thread.selected_connectors, limit=8),
+        preferred_image_model=thread.preferred_image_model,
+        preferred_video_model=thread.preferred_video_model,
+        is_model_auto_mode=bool(thread.is_model_auto_mode),
+        context_type="thread",
+        context_thread_id=thread.id,
+        cloud_computer=False,
+    )
+    apply_context_defaults(db, task)
+    task.next_run_at = next_run_time(task.schedule, timezone=task.timezone) if task.enabled else None
+    db.add(task)
+    return _finalize_saas_scheduled_task(db, thread, task, int(user_id), metadata, updated=False)
 
 
 class CronCreateToolInput(BaseModel):
@@ -249,7 +311,7 @@ class CronCreateTool(BaseTool):
         arguments: CronCreateToolInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
-        blocked = scheduled_run_cron_block_result(context.metadata)
+        blocked = scheduled_run_cron_block_result(context.metadata, tool_name=self.name)
         if blocked is not None:
             return blocked
         if not validate_cron_expression(arguments.schedule):

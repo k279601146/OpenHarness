@@ -202,7 +202,12 @@ def _is_prompt_too_long_error(exc: Exception) -> bool:
     )
 
 
-def _bounded_completion_tokens(max_tokens: int, context_window_tokens: int | None = None) -> int:
+def _bounded_completion_tokens(
+    max_tokens: int,
+    context_window_tokens: int | None = None,
+    *,
+    model: str | None = None,
+) -> int:
     """Return a conservative per-request output token cap.
 
     Some OpenAI-compatible providers reject very large ``max_tokens`` before
@@ -210,15 +215,20 @@ def _bounded_completion_tokens(max_tokens: int, context_window_tokens: int | Non
     config from making every turn fail while preserving normal defaults.
     """
     limit = MAX_SAFE_COMPLETION_TOKENS
-    if context_window_tokens is not None and context_window_tokens > 0:
-        limit = min(limit, int(context_window_tokens))
+    resolved_window = context_window_tokens
+    if (resolved_window is None or resolved_window <= 0) and model:
+        from openharness.services.compact import get_context_window
+
+        resolved_window = get_context_window(model)
+    if resolved_window is not None and resolved_window > 0:
+        limit = min(limit, int(resolved_window))
     return max(1, min(int(max_tokens), limit))
 
 
 def _tool_available_for_context(tool_name: str, context: QueryContext) -> bool:
     if (
         tool_name in SCHEDULE_MANAGEMENT_TOOL_NAMES
-        and is_schedule_management_blocked(context.tool_metadata)
+        and is_schedule_management_blocked(context.tool_metadata, tool_name=tool_name)
     ):
         return False
     return True
@@ -227,7 +237,7 @@ def _tool_available_for_context(tool_name: str, context: QueryContext) -> bool:
 def _tool_unavailable_message(tool_name: str, context: QueryContext) -> str:
     if (
         tool_name in SCHEDULE_MANAGEMENT_TOOL_NAMES
-        and is_schedule_management_blocked(context.tool_metadata)
+        and is_schedule_management_blocked(context.tool_metadata, tool_name=tool_name)
     ):
         return SCHEDULED_RUN_CRON_BLOCK_MESSAGE
     return (
@@ -1375,13 +1385,15 @@ async def run_query(
 
     inbox = context.inbox or AgentInbox()
     compact_state = AutoCompactState()
-    reactive_compact_attempted = False
+    consecutive_reactive_compacts = 0
+    max_reactive_compacts_per_turn = 2
     image_offload_attempts = 0
     repeat_tracker = RepeatToolTracker()
     last_compaction_result: tuple[list[ConversationMessage], bool] = (messages, False)
     effective_max_tokens = _bounded_completion_tokens(
         context.max_tokens,
         context.context_window_tokens,
+        model=context.model,
     )
     reported_token_clamp = False
 
@@ -1389,6 +1401,7 @@ async def run_query(
         *,
         trigger: str,
         force: bool = False,
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[tuple[StreamEvent, UsageSnapshot | None]]:
         nonlocal last_compaction_result
         progress_queue: asyncio.Queue[CompactProgressEvent] = asyncio.Queue()
@@ -1402,6 +1415,7 @@ async def run_query(
                 api_client=context.api_client,
                 model=context.model,
                 system_prompt=context.system_prompt,
+                tools=tools,
                 state=compact_state,
                 progress_callback=_progress,
                 force=force,
@@ -1410,6 +1424,7 @@ async def run_query(
                 carryover_metadata=context.tool_metadata,
                 context_window_tokens=context.context_window_tokens,
                 auto_compact_threshold_tokens=context.auto_compact_threshold_tokens,
+                max_output_tokens=effective_max_tokens,
             )
         )
         while True:
@@ -1478,8 +1493,9 @@ async def run_query(
                     f"using {effective_max_tokens}."
                 )
             ), None
+        active_tool_schemas = _tool_schemas_for_context(context)
         # --- auto-compact check before calling the model ---------------
-        async for event, usage in _stream_compaction(trigger="auto"):
+        async for event, usage in _stream_compaction(trigger="auto", tools=active_tool_schemas):
             yield event, usage
         compacted_messages, was_compacted = last_compaction_result
         if compacted_messages is not messages:
@@ -1535,7 +1551,7 @@ async def run_query(
                 context=context,
                 messages=messages,
                 effective_max_tokens=effective_max_tokens,
-                tool_schemas=_tool_schemas_for_context(context),
+                tool_schemas=active_tool_schemas,
                 heartbeat_seconds=AGENT_PROGRESS_HEARTBEAT_SECONDS,
                 timing=turn_trace,
             ):
@@ -1597,15 +1613,24 @@ async def run_query(
                         ), None
                         turn_count = max(0, turn_count - 1)
                         continue
-            if not reactive_compact_attempted and _is_prompt_too_long_error(exc):
-                reactive_compact_attempted = True
+            if consecutive_reactive_compacts < max_reactive_compacts_per_turn and _is_prompt_too_long_error(exc):
+                consecutive_reactive_compacts += 1
                 yield StatusEvent(message=REACTIVE_COMPACT_STATUS_MESSAGE), None
-                async for event, usage in _stream_compaction(trigger="reactive", force=True):
+                async for event, usage in _stream_compaction(
+                    trigger="reactive",
+                    force=True,
+                    tools=active_tool_schemas,
+                ):
                     yield event, usage
                 compacted_messages, was_compacted = last_compaction_result
                 if compacted_messages is not messages:
                     messages[:] = compacted_messages
                 if was_compacted:
+                    if isinstance(context.tool_metadata, dict):
+                        tracker = context.tool_metadata.get("prompt_context_tracker")
+                        if tracker is not None and hasattr(tracker, "notify_compacted"):
+                            tracker.notify_compacted()
+                    turn_count = max(0, turn_count - 1)
                     continue
             if "connect" in error_msg.lower() or "timeout" in error_msg.lower() or "network" in error_msg.lower():
                 yield ErrorEvent(
@@ -1631,6 +1656,7 @@ async def run_query(
             if _query_cancelled(context):
                 return
             raise RuntimeError("Model stream finished without a final message")
+        consecutive_reactive_compacts = 0
         final_message = model_result.message
         usage = model_result.usage
 

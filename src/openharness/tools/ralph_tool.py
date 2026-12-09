@@ -53,6 +53,12 @@ class RalphToolInput(BaseModel):
         default=None,
         description="Optional AgentPreset for each round's fresh worker.",
     )
+    round_timeout_seconds: float = Field(
+        default=600.0,
+        ge=30.0,
+        le=3600.0,
+        description="Maximum seconds to wait for each round's fresh worker.",
+    )
 
 
 class RalphOutputModel(BaseModel):
@@ -142,7 +148,7 @@ class RalphTool(BaseTool):
                 )
                 wait_res = await runtime.wait_for_agents(
                     agent_ids=[rec.agent_id],
-                    timeout_seconds=180.0,
+                    timeout_seconds=float(arguments.round_timeout_seconds),
                     cancellation_token=context.cancellation_token,
                 )
                 completed = wait_res.get("completed") or []

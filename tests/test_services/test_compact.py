@@ -635,3 +635,110 @@ def test_should_autocompact_uses_custom_context_window():
         AutoCompactState(),
         context_window_tokens=4000,
     ) is True
+
+
+@pytest.mark.asyncio
+async def test_auto_compact_reaches_llm_summary_without_file_session_memory():
+    messages = [
+        ConversationMessage(role="user", content=[TextBlock(text=(f"user {index} " * 200).strip())])
+        if index % 2 == 0
+        else ConversationMessage(role="assistant", content=[TextBlock(text=(f"assistant {index} " * 200).strip())])
+        for index in range(20)
+    ]
+    client = _CompactApiClient(["<summary>llm full summary</summary>"])
+    metadata: dict[str, object] = {}
+
+    compacted, was_compacted = await auto_compact_if_needed(
+        messages,
+        api_client=client,
+        model="deepseek-v4-flash",
+        state=AutoCompactState(),
+        auto_compact_threshold_tokens=1_000,
+        carryover_metadata=metadata,
+    )
+
+    assert was_compacted is True
+    assert len(client.requests) == 1
+    assert any("llm full summary" in msg.text for msg in compacted)
+    assert "last_compact_summary" in metadata
+
+
+@pytest.mark.asyncio
+async def test_force_reactive_compact_does_not_short_circuit_after_microcompact():
+    messages = []
+    for idx in range(6):
+        tool_id = f"toolu_{idx}"
+        messages.append(
+            ConversationMessage(
+                role="assistant",
+                content=[ToolUseBlock(id=tool_id, name="bash", input={"command": f"echo {idx}"})],
+            )
+        )
+        messages.append(
+            ConversationMessage(
+                role="user",
+                content=[ToolResultBlock(tool_use_id=tool_id, content=("line " * 400).strip())],
+            )
+        )
+    client = _CompactApiClient(["<summary>reactive summary</summary>"])
+
+    compacted, was_compacted = await auto_compact_if_needed(
+        messages,
+        api_client=client,
+        model="deepseek-v4-flash",
+        state=AutoCompactState(),
+        force=True,
+        trigger="reactive",
+        auto_compact_threshold_tokens=500_000,
+    )
+
+    assert was_compacted is True
+    assert len(client.requests) == 1
+    assert any("reactive summary" in msg.text for msg in compacted)
+
+
+@pytest.mark.asyncio
+async def test_compact_conversation_clamps_summary_max_tokens_and_handles_single_round_ptl():
+    from openharness.services.compact import truncate_head_for_ptl_retry
+
+    single_round_messages = [
+        ConversationMessage.from_user_text("big task"),
+        ConversationMessage(role="assistant", content=[ToolUseBlock(id="t1", name="bash", input={"command": "1"})]),
+        ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id="t1", content="r1")]),
+        ConversationMessage(role="assistant", content=[ToolUseBlock(id="t2", name="bash", input={"command": "2"})]),
+        ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id="t2", content="r2")]),
+        ConversationMessage(role="assistant", content=[ToolUseBlock(id="t3", name="bash", input={"command": "3"})]),
+        ConversationMessage(role="user", content=[ToolResultBlock(tool_use_id="t3", content="r3")]),
+        ConversationMessage(role="assistant", content=[TextBlock(text="recent")]),
+    ]
+    truncated = truncate_head_for_ptl_retry(single_round_messages[:-1])
+    assert truncated is not None
+    assert len(truncated) < len(single_round_messages[:-1])
+
+    client = _CompactApiClient(["<summary>clamped ok</summary>"])
+    await compact_conversation(
+        single_round_messages,
+        api_client=client,
+        model="gpt-4o",
+        preserve_recent=2,
+        max_output_tokens=8192,
+    )
+    assert client.requests[0].max_tokens == 8192
+
+
+def test_should_autocompact_counts_system_prompt_tools_and_conservative_defaults():
+    from openharness.services.compact import get_context_window
+
+    assert get_context_window("deepseek-v4-flash") == 128_000
+    assert get_context_window("kimi-k2.5") == 131_072
+    assert get_context_window("gemini-3.7-flash") == 1_000_000
+
+    messages = [ConversationMessage.from_user_text("hi")]
+    assert should_autocompact(
+        messages,
+        "deepseek-v4-flash",
+        AutoCompactState(),
+        auto_compact_threshold_tokens=500,
+        system_prompt="x " * 1000,
+        tools=[{"name": "t", "description": "d " * 200}],
+    ) is True

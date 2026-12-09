@@ -192,6 +192,8 @@ class SubagentRuntime:
         default_model: str,
         max_tokens: int = 8192,
         effort: str | None = None,
+        context_window_tokens: int | None = None,
+        auto_compact_threshold_tokens: int | None = None,
         system_prompt: str = "",
         max_depth: int = 2,
         default_max_turns: int = 40,
@@ -208,6 +210,14 @@ class SubagentRuntime:
         self._default_model = default_model
         self._max_tokens = max(512, int(max_tokens))
         self._effort = effort
+        self._context_window_tokens = (
+            int(context_window_tokens) if context_window_tokens and int(context_window_tokens) > 0 else None
+        )
+        self._auto_compact_threshold_tokens = (
+            int(auto_compact_threshold_tokens)
+            if auto_compact_threshold_tokens and int(auto_compact_threshold_tokens) > 0
+            else None
+        )
         self._base_system_prompt = system_prompt
         self._max_depth = max(1, int(max_depth))
         self._default_max_turns = max(1, int(default_max_turns))
@@ -835,6 +845,7 @@ class SubagentRuntime:
             }
         )
 
+        inherit_parent_limits = record.model == self._default_model
         context = QueryContext(
             api_client=self._api_client,
             tool_registry=record.tool_registry or self._tool_registry,
@@ -844,6 +855,8 @@ class SubagentRuntime:
             system_prompt=record.system_prompt,
             max_tokens=self._max_tokens,
             effort=self._effort,
+            context_window_tokens=self._context_window_tokens if inherit_parent_limits else None,
+            auto_compact_threshold_tokens=self._auto_compact_threshold_tokens if inherit_parent_limits else None,
             max_turns=record.max_turns,
             tool_metadata=child_metadata,
             cancellation_token=record.cancellation_token,

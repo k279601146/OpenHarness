@@ -186,6 +186,27 @@ async def _smart_sleep(delay: float, attempt: int, max_attempts: int):
             log.debug(f"Still waiting for retry... (remaining {remaining:.1f}s)")
 
 
+def _merge_consecutive_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge consecutive same-role messages so Anthropic strict turn alternation holds."""
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        if not merged or merged[-1].get("role") != msg.get("role"):
+            merged.append(
+                {
+                    "role": msg.get("role"),
+                    "content": list(msg.get("content") or []),
+                }
+            )
+            continue
+        prev_content = merged[-1]["content"]
+        curr_content = msg.get("content") or []
+        if isinstance(prev_content, list) and isinstance(curr_content, list):
+            prev_content.extend(curr_content)
+        else:
+            merged.append(msg)
+    return merged
+
+
 class AnthropicApiClient:
     """Thin wrapper around the Anthropic async SDK with retry logic."""
 
@@ -284,7 +305,9 @@ class AnthropicApiClient:
         """Single attempt at streaming a message."""
         params: dict[str, Any] = {
             "model": request.model,
-            "messages": [message.to_api_param() for message in request.messages],
+            "messages": _merge_consecutive_anthropic_messages(
+                [message.to_api_param() for message in request.messages]
+            ),
             "max_tokens": request.max_tokens,
         }
         if request.system_prompt:

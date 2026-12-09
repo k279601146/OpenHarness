@@ -28,7 +28,7 @@ class CronToggleTool(BaseTool):
         arguments: CronToggleToolInput,
         context: ToolExecutionContext,
     ) -> ToolResult:
-        blocked = scheduled_run_cron_block_result(context.metadata)
+        blocked = scheduled_run_cron_block_result(context.metadata, tool_name=self.name)
         if blocked is not None:
             return blocked
         if not set_job_enabled(arguments.name, arguments.enabled):

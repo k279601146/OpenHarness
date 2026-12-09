@@ -37,7 +37,7 @@ from openharness.engine.stream_events import (
 from openharness.permissions import PermissionChecker, PermissionMode
 from openharness.tasks import get_task_manager
 from openharness.tools import create_default_tool_registry
-from openharness.tools.ask_user_question_tool import AskUserQuestionPaused
+from openharness.tools.ask_user_interaction import AskUserQuestionPaused
 from openharness.tools.base import BaseTool, ToolExecutionContext, ToolRegistry, ToolResult
 from openharness.services.session_storage import load_session_events
 from openharness.tools.glob_tool import GlobTool
@@ -54,6 +54,7 @@ from openharness.engine.query import (
     _prepare_tool_call,
     _resolve_permission_file_path,
     _run_tool_with_progress,
+    _tool_available_for_context,
     _tool_schemas_for_context,
 )
 
@@ -1611,6 +1612,42 @@ def test_tool_schemas_for_context_blocks_schedule_tools_during_scheduled_run(tmp
     assert "remote_trigger" not in names
 
 
+def test_tool_availability_allows_self_update_tools_during_scheduled_run(tmp_path: Path):
+    registry = create_default_tool_registry()
+    context = _tool_context(
+        tmp_path,
+        registry,
+        PermissionSettings(mode=PermissionMode.DEFAULT),
+        tool_metadata={
+            "scheduled_run": {
+                "scheduled_run_id": "run_1",
+                "scheduled_task_id": "task_1",
+                "allow_schedule_management": False,
+                "allow_self_update": True,
+            },
+        },
+    )
+
+    assert _tool_available_for_context("cron_list", context) is True
+    assert _tool_available_for_context("cron_create", context) is True
+    assert _tool_available_for_context("cron_delete", context) is False
+    assert _tool_available_for_context("cron_toggle", context) is False
+
+    # Initial schema injection stays scoped until activated via tool_search
+    initial_names = _schema_names_for_context(context)
+    assert "cron_create" not in initial_names
+    assert "cron_list" not in initial_names
+
+    # Once activated via tool_search (invoked_tools), cron_list/cron_create schemas are exposed,
+    # while cron_delete/cron_toggle remain blocked.
+    context.tool_metadata["invoked_tools"] = ["cron_list", "cron_create", "cron_delete", "cron_toggle"]
+    activated_names = _schema_names_for_context(context)
+    assert "cron_list" in activated_names
+    assert "cron_create" in activated_names
+    assert "cron_delete" not in activated_names
+    assert "cron_toggle" not in activated_names
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_call_blocks_sensitive_directory_roots(tmp_path: Path):
     sensitive_dir = tmp_path / ".ssh"
@@ -2437,3 +2474,114 @@ async def test_query_engine_drops_empty_assistant_messages(tmp_path: Path):
     assert not any(isinstance(event, AssistantTurnComplete) for event in events)
     assert len(engine.messages) == 1
     assert engine.messages[0].role == "user"
+
+
+@pytest.mark.asyncio
+async def test_subagent_runtime_propagates_context_window_limits(tmp_path: Path, monkeypatch):
+    from openharness.coordinator.subagent_runtime import SubagentRuntime
+
+    captured_contexts: list[QueryContext] = []
+
+    async def _fake_run_query(context: QueryContext, messages: list[ConversationMessage]):
+        captured_contexts.append(context)
+        msg = ConversationMessage(role="assistant", content=[TextBlock(text="subagent ok")])
+        yield AssistantTurnComplete(message=msg, usage=UsageSnapshot(input_tokens=1, output_tokens=1)), None
+
+    monkeypatch.setattr("openharness.engine.query.run_query", _fake_run_query)
+
+    runtime = SubagentRuntime(
+        api_client=StaticApiClient("unused"),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(PermissionSettings(mode=PermissionMode.FULL_AUTO)),
+        cwd=tmp_path,
+        default_model="deepseek-v4-flash",
+        context_window_tokens=64_000,
+        auto_compact_threshold_tokens=42_000,
+    )
+    rec = await runtime.spawn(description="worker", prompt="do work", name="worker")
+    await runtime.wait_for_agents(agent_ids=[rec.agent_id], timeout_seconds=5.0)
+
+    assert len(captured_contexts) == 1
+    assert captured_contexts[0].context_window_tokens == 64_000
+    assert captured_contexts[0].auto_compact_threshold_tokens == 42_000
+
+
+@pytest.mark.asyncio
+async def test_query_engine_reactive_compact_recovers_twice_and_notifies_tracker(tmp_path: Path):
+    from openharness.prompts.context import PromptContextSnapshot, PromptContextTracker
+
+    class _TrackerSpy(PromptContextTracker):
+        def __init__(self) -> None:
+            super().__init__()
+            self.compacted_calls = 0
+
+        def notify_compacted(self) -> None:
+            self.compacted_calls += 1
+            super().notify_compacted()
+
+    class _TwoPtlClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def stream_message(self, request):
+            self.calls += 1
+            if self.calls in {1, 4}:
+                raise RequestFailure("context_length_exceeded: prompt too long")
+            if self.calls in {2, 5}:
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(role="assistant", content=[TextBlock(text="<summary>compact</summary>")]),
+                    usage=UsageSnapshot(input_tokens=1, output_tokens=1),
+                    stop_reason="end_turn",
+                )
+                return
+            if self.calls == 3:
+                yield ApiMessageCompleteEvent(
+                    message=ConversationMessage(
+                        role="assistant",
+                        content=[ToolUseBlock(id="t_step1", name="echo_tool", input={})],
+                    ),
+                    usage=UsageSnapshot(input_tokens=1, output_tokens=1),
+                    stop_reason="tool_use",
+                )
+                return
+            yield ApiMessageCompleteEvent(
+                message=ConversationMessage(role="assistant", content=[TextBlock(text="all done")]),
+                usage=UsageSnapshot(input_tokens=1, output_tokens=1),
+                stop_reason="end_turn",
+            )
+
+    class _EchoInput(BaseModel):
+        pass
+
+    class _EchoTool(BaseTool):
+        name = "echo_tool"
+        description = "echo"
+        input_model = _EchoInput
+
+        async def execute(self, arguments, context):
+            return ToolResult(output="ok " * 500)
+
+    registry = ToolRegistry()
+    registry.register(_EchoTool())
+    tracker = _TrackerSpy()
+    engine = QueryEngine(
+        api_client=_TwoPtlClient(),
+        tool_registry=registry,
+        permission_checker=PermissionChecker(PermissionSettings(mode=PermissionMode.FULL_AUTO)),
+        cwd=tmp_path,
+        model="deepseek-v4-flash",
+        system_prompt="system",
+        context_window_tokens=128_000,
+        auto_compact_threshold_tokens=120_000,
+        tool_metadata={
+            "prompt_context_tracker": tracker,
+            "dynamic_prompt_context_snapshot": PromptContextSnapshot.from_sections(["dynamic"]),
+        },
+    )
+    engine.load_messages([ConversationMessage.from_user_text(f"m{i} " * 50) for i in range(8)])
+
+    events = [event async for event in engine.submit_message("final prompt")]
+
+    assert tracker.compacted_calls == 2
+    assert isinstance(events[-1], AssistantTurnComplete)
+    assert events[-1].message.text == "all done"
