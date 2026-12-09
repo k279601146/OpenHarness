@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -146,7 +147,8 @@ class FileReadTool(BaseTool):
             size = path.stat().st_size
             if suffix in IMAGE_READABLE_EXTENSIONS and 0 < size <= MAX_IMAGE_READ_BYTES:
                 try:
-                    image_result = _build_image_read_result(
+                    image_result = await asyncio.to_thread(
+                        _build_image_read_result,
                         raw_bytes=path.read_bytes(),
                         display_path=str(path),
                         suffix=suffix,
@@ -226,7 +228,8 @@ class FileReadTool(BaseTool):
         raw = path.read_bytes()
         if b"\x00" in raw:
             if sniff_image_media_type(raw) is not None and len(raw) <= MAX_IMAGE_READ_BYTES:
-                image_result = _build_image_read_result(
+                image_result = await asyncio.to_thread(
+                    _build_image_read_result,
                     raw_bytes=raw,
                     display_path=str(path),
                     suffix=suffix,
@@ -308,7 +311,8 @@ async def _read_sandbox_file(arguments: FileReadToolInput, context: ToolExecutio
                     if isinstance(raw_img, str)
                     else bytes(raw_img)
                 )
-                image_result = _build_image_read_result(
+                image_result = await asyncio.to_thread(
+                    _build_image_read_result,
                     raw_bytes=img_bytes,
                     display_path=sandbox_path,
                     suffix=suffix,
@@ -339,7 +343,8 @@ async def _read_sandbox_file(arguments: FileReadToolInput, context: ToolExecutio
     else:
         if b"\x00" in data:
             if sniff_image_media_type(data) is not None and len(data) <= MAX_IMAGE_READ_BYTES:
-                image_result = _build_image_read_result(
+                image_result = await asyncio.to_thread(
+                    _build_image_read_result,
                     raw_bytes=data,
                     display_path=sandbox_path,
                     suffix=suffix,

@@ -116,6 +116,19 @@ def uses_e2b_task_workspace(context: ToolExecutionContext) -> bool:
     )
 
 
+def _get_session_attr(session: Any, name: str, factory: Any) -> Any:
+    """Return session-scoped state, initializing it on *session* when missing."""
+    existing = getattr(session, name, None)
+    if existing is not None:
+        return existing
+    value = factory()
+    try:
+        setattr(session, name, value)
+    except Exception:
+        pass
+    return value
+
+
 async def get_e2b_task_session(context: ToolExecutionContext):
     if not uses_e2b_task_workspace(context):
         return None
@@ -143,12 +156,25 @@ async def get_e2b_task_session(context: ToolExecutionContext):
         )
     if session is None or not session.is_running:
         raise SandboxUnavailableError("E2B task workspace is not running")
+    setup_lock = _get_session_attr(session, "_sandbox_setup_lock", asyncio.Lock)
+    marker_id = str(metadata.get("turn_id") or "turn")
+    baseline_key = (thread_id, marker_id)
+    baselines = _get_session_attr(session, "_sandbox_auto_sync_baselines", dict)
     if not metadata.get("auto_sync_baseline_path"):
-        metadata["auto_sync_baseline_path"] = await touch_task_auto_sync_baseline(
-            session,
-            thread_id,
-            marker_id=str(metadata.get("turn_id") or "turn"),
-        )
+        cached_baseline = baselines.get(baseline_key)
+        if cached_baseline:
+            metadata["auto_sync_baseline_path"] = cached_baseline
+        else:
+            async with setup_lock:
+                cached_baseline = baselines.get(baseline_key)
+                if not cached_baseline:
+                    cached_baseline = await touch_task_auto_sync_baseline(
+                        session,
+                        thread_id,
+                        marker_id=marker_id,
+                    )
+                    baselines[baseline_key] = cached_baseline
+                metadata["auto_sync_baseline_path"] = cached_baseline
     await ensure_selected_skills_installed_in_sandbox(context, session)
     await _ensure_sandbox_inputs(context, session)
     await ensure_spilled_tool_outputs_in_sandbox(context, session)
@@ -175,39 +201,65 @@ async def ensure_spilled_tool_outputs_in_sandbox(context: ToolExecutionContext, 
         return
 
     session_key = str(getattr(session, "sandbox_id", "") or id(session))
-    synced = metadata.setdefault("_sandbox_spills_synced", set())
-    pending = [
-        (path, f"{session_key}:{path.name}:{path.stat().st_size}")
-        for path in spill_files
-        if f"{session_key}:{path.name}:{path.stat().st_size}" not in synced
-    ]
-    if not pending:
-        return
+    synced = _get_session_attr(session, "_sandbox_spills_synced", set)
+    meta_synced = metadata.setdefault("_sandbox_spills_synced", set())
+    if isinstance(meta_synced, set):
+        synced.update(meta_synced)
+    created_dirs = _get_session_attr(session, "_sandbox_spill_dirs_created", set)
+    spill_lock = _get_session_attr(session, "_sandbox_spill_lock", asyncio.Lock)
 
-    target_dir = posixpath.join(sandbox_primary_workspace(context), ".openharness", "tool_artifacts")
-    mkdir_proc = await session.exec_command(f"mkdir -p {shlex.quote(target_dir)}")
-    await mkdir_proc.communicate()
-    for path, cache_key in pending:
-        target_path = posixpath.join(target_dir, path.name)
-        await session.write_file_binary(target_path, path.read_bytes())
-        synced.add(cache_key)
+    async with spill_lock:
+        pending = [
+            (path, f"{session_key}:{path.name}:{path.stat().st_size}")
+            for path in spill_files
+            if f"{session_key}:{path.name}:{path.stat().st_size}" not in synced
+        ]
+        if not pending:
+            return
+
+        target_dir = posixpath.join(sandbox_primary_workspace(context), ".openharness", "tool_artifacts")
+        dir_key = f"{session_key}:{target_dir}"
+        if dir_key not in created_dirs:
+            mkdir_proc = await session.exec_command(f"mkdir -p {shlex.quote(target_dir)}")
+            await mkdir_proc.communicate()
+            created_dirs.add(dir_key)
+        for path, cache_key in pending:
+            target_path = posixpath.join(target_dir, path.name)
+            await session.write_file_binary(target_path, path.read_bytes())
+            synced.add(cache_key)
+            if isinstance(meta_synced, set):
+                meta_synced.add(cache_key)
 
 
 async def _ensure_sandbox_inputs(context: ToolExecutionContext, session: Any) -> None:
     metadata = context.metadata or {}
-    if metadata.get("_sandbox_inputs_ensured"):
+    if metadata.get("_sandbox_inputs_ensured") or getattr(session, "_sandbox_inputs_ensured", False):
+        metadata["_sandbox_inputs_ensured"] = True
         return
     ensure = metadata.get("ensure_sandbox_inputs")
     if not callable(ensure):
         metadata["_sandbox_inputs_ensured"] = True
+        try:
+            setattr(session, "_sandbox_inputs_ensured", True)
+        except Exception:
+            pass
         return
-    try:
-        result = ensure(session)
-        if inspect.isawaitable(result):
-            await result
-    except Exception as exc:
-        raise SandboxUnavailableError("Failed to prepare sandbox input files") from exc
-    metadata["_sandbox_inputs_ensured"] = True
+    setup_lock = _get_session_attr(session, "_sandbox_setup_lock", asyncio.Lock)
+    async with setup_lock:
+        if getattr(session, "_sandbox_inputs_ensured", False):
+            metadata["_sandbox_inputs_ensured"] = True
+            return
+        try:
+            result = ensure(session)
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:
+            raise SandboxUnavailableError("Failed to prepare sandbox input files") from exc
+        metadata["_sandbox_inputs_ensured"] = True
+        try:
+            setattr(session, "_sandbox_inputs_ensured", True)
+        except Exception:
+            pass
 
 
 def to_sandbox_path(
@@ -233,6 +285,11 @@ def to_sandbox_path(
     if not _is_under_any(path, roots):
         scope = "write" if for_write else "read/search"
         allowed = ", ".join(roots)
+        if for_write:
+            raise ValueError(
+                f"Sandbox path is outside the allowed {scope} roots ({allowed}): {path}. "
+                f"Write inside {workspace} (or pass a relative path such as 'doc/file.md', which resolves under {workspace})."
+            )
         raise ValueError(f"Sandbox path is outside the allowed {scope} roots ({allowed}): {path}")
     return path
 

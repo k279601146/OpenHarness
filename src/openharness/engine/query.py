@@ -90,6 +90,8 @@ MAX_TRACKED_USER_GOALS = 5
 MAX_TRACKED_ACTIVE_ARTIFACTS = 8
 MAX_TRACKED_VERIFIED_WORK = 10
 AGENT_PROGRESS_HEARTBEAT_SECONDS = 8.0
+EMPTY_RESPONSE_MAX_RETRIES = 2
+EMPTY_RESPONSE_RETRY_BASE_DELAY_SECONDS = 0.25
 
 
 def _elapsed_ms(started_at: float) -> int:
@@ -706,6 +708,7 @@ class QueryContext:
     steer_poller: Callable[[], Awaitable[list[str]] | list[str]] | None = None
     max_parallel_tool_calls: int = 8
     auto_drain_subagents: bool = True
+    wrap_up_before_max_turns: int = 0
 
 
 def _append_capped_unique(bucket: list[Any], value: Any, *, limit: int) -> None:
@@ -1228,6 +1231,8 @@ class RepeatToolTracker:
         self._include = {item.strip().lower() for item in include} if include is not None else None
         self._last_key: tuple[str, str] | None = None
         self._streak = 0
+        self._error_streaks: dict[str, int] = {}
+        self._error_thresholds: tuple[int, ...] = (3, 5)
 
     @property
     def streak(self) -> int:
@@ -1237,6 +1242,7 @@ class RepeatToolTracker:
         """Reset repeat tracking (e.g., when a new user steer/prompt arrives)."""
         self._last_key = None
         self._streak = 0
+        self._error_streaks.clear()
 
     def record_call(self, tool_name: str, tool_input: dict[str, Any] | Any) -> str | None:
         normalized_name = (tool_name or "").strip().lower()
@@ -1295,6 +1301,33 @@ class RepeatToolTracker:
             if msg is not None:
                 reminder = msg
         return reminder
+
+    def record_results(self, results: list[tuple[str, bool, str]]) -> str | None:
+        """Track consecutive tool failures per tool and emit strategy-change warnings."""
+        warning: str | None = None
+        for tool_name, is_error, output in results:
+            normalized_name = (tool_name or "").strip().lower()
+            if normalized_name in self._exclude:
+                continue
+            if self._include is not None and normalized_name not in self._include:
+                continue
+            if not is_error:
+                self._error_streaks[normalized_name] = 0
+                continue
+            streak = self._error_streaks.get(normalized_name, 0) + 1
+            self._error_streaks[normalized_name] = streak
+            should_notify = (
+                streak in self._error_thresholds
+                or (streak > self._error_thresholds[-1] and (streak - self._error_thresholds[-1]) % 3 == 0)
+            )
+            if should_notify:
+                preview = " ".join(str(output or "").split())[:240]
+                warning = (
+                    f"[Consecutive Tool Failure Warning] Tool '{tool_name}' has failed {streak} "
+                    f"consecutive times (latest error: {preview}). Stop retrying the same approach; "
+                    "change parameters, use a different tool/fallback, or conclude with the blocker."
+                )
+        return warning
 
 
 def _has_root_subagent_runtime(context: QueryContext) -> bool:
@@ -1387,6 +1420,7 @@ async def run_query(
     compact_state = AutoCompactState()
     consecutive_reactive_compacts = 0
     max_reactive_compacts_per_turn = 2
+    consecutive_empty_responses = 0
     image_offload_attempts = 0
     repeat_tracker = RepeatToolTracker()
     last_compaction_result: tuple[list[ConversationMessage], bool] = (messages, False)
@@ -1494,6 +1528,24 @@ async def run_query(
                 )
             ), None
         active_tool_schemas = _tool_schemas_for_context(context)
+        if context.max_turns is not None and context.wrap_up_before_max_turns > 0:
+            remaining_turns = context.max_turns - turn_count
+            if remaining_turns == 0:
+                active_tool_schemas = []
+                messages.append(
+                    ConversationMessage.from_user_text(
+                        "[Final Turn Notice] This is your final turn and tools are now disabled. "
+                        "Immediately write your complete findings and conclusions based on the information gathered so far, "
+                        "clearly noting any gaps."
+                    )
+                )
+            elif remaining_turns == context.wrap_up_before_max_turns:
+                messages.append(
+                    ConversationMessage.from_user_text(
+                        f"[Budget Notice] You have {remaining_turns} turns remaining before your turn limit. "
+                        "Stop exploratory tool calls and prepare your structured final summary now."
+                    )
+                )
         # --- auto-compact check before calling the model ---------------
         async for event, usage in _stream_compaction(trigger="auto", tools=active_tool_schemas):
             yield event, usage
@@ -1685,6 +1737,45 @@ async def run_query(
                 coordinator_context_message = messages.pop()
 
         if final_message.role == "assistant" and final_message.is_effectively_empty():
+            if consecutive_empty_responses < EMPTY_RESPONSE_MAX_RETRIES and not _query_cancelled(context):
+                consecutive_empty_responses += 1
+                delay = EMPTY_RESPONSE_RETRY_BASE_DELAY_SECONDS * consecutive_empty_responses
+                log.warning(
+                    "dropping empty assistant message from provider response; retrying (%d/%d)",
+                    consecutive_empty_responses,
+                    EMPTY_RESPONSE_MAX_RETRIES,
+                )
+                yield StatusEvent(
+                    message=(
+                        f"Model returned an empty response; retrying "
+                        f"({consecutive_empty_responses}/{EMPTY_RESPONSE_MAX_RETRIES})..."
+                    ),
+                    kind="model_retrying",
+                    attempt=consecutive_empty_responses,
+                    max_attempts=EMPTY_RESPONSE_MAX_RETRIES,
+                    delay_seconds=delay,
+                ), None
+                if delay > 0:
+                    if context.cancellation_token is not None:
+                        try:
+                            await asyncio.wait_for(context.cancellation_token.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(delay)
+                if _query_cancelled(context):
+                    yield _progress_event(
+                        "turn_aborted",
+                        "",
+                        status="error",
+                        workspace=str((context.tool_metadata or {}).get("workspace_backend") or ""),
+                        metadata={"reason": _query_cancel_reason(context), "stage": "empty_response_retry"},
+                        timing=turn_trace,
+                    ), None
+                    return
+                turn_count = max(0, turn_count - 1)
+                continue
+
             log.warning("dropping empty assistant message from provider response")
             yield ErrorEvent(
                 message=(
@@ -1701,6 +1792,7 @@ async def run_query(
                 timing=turn_trace,
             ), None
             return
+        consecutive_empty_responses = 0
 
         if not final_message.tool_uses:
             yield _progress_event(
@@ -1867,7 +1959,7 @@ async def run_query(
                         try:
                             progress_event, item = await asyncio.wait_for(single_queue.get(), timeout=0.2)
                         except asyncio.TimeoutError:
-                            if single_task.done():
+                            if single_task.done() and single_queue.empty():
                                 break
                             continue
                         if progress_event is not None:
@@ -1877,6 +1969,14 @@ async def run_query(
                         if item is not None:
                             result = item
                     await asyncio.gather(single_task, return_exceptions=True)
+                    while result is None and not single_queue.empty():
+                        progress_event, item = single_queue.get_nowait()
+                        if progress_event is not None:
+                            yield progress_event, None
+                        if isinstance(item, BaseException):
+                            raise item
+                        if item is not None:
+                            result = item
                     for sub_evt in _drain_subagent_events(context):
                         yield sub_evt, None
                 else:
@@ -2015,6 +2115,8 @@ async def run_query(
                                 result_queue.get(), timeout=0.2
                             )
                         except asyncio.TimeoutError:
+                            if all(t.done() for t in tasks) and result_queue.empty():
+                                break
                             continue
                         if progress_event is not None:
                             yield progress_event, None
@@ -2192,11 +2294,18 @@ async def run_query(
                 raise paused_interaction
 
         repeat_reminder = repeat_tracker.record_batch([(tc.name, tc.input) for tc in tool_calls])
-        if repeat_reminder and tool_results:
+        failure_reminder = repeat_tracker.record_results(
+            [
+                (tc.name, bool(tr.is_error), tr.content)
+                for tc, tr in zip(tool_calls, tool_results)
+            ]
+        )
+        extra_reminders = [msg for msg in (repeat_reminder, failure_reminder) if msg]
+        if extra_reminders and tool_results:
             last_result_block = tool_results[-1]
             tool_results[-1] = last_result_block.model_copy(
                 update={
-                    "additional_contexts": [*last_result_block.additional_contexts, repeat_reminder],
+                    "additional_contexts": [*last_result_block.additional_contexts, *extra_reminders],
                 }
             )
         turn_content_blocks: list[Any] = list(tool_results)

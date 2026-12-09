@@ -63,6 +63,7 @@ async def create_shell_subprocess(
     thread_id: str | None = None,
     db_session: Any | None = None,
     workspace_backend: str | None = None,
+    timeout: float | None = None,
 ) -> asyncio.subprocess.Process:
     """Spawn a shell command with platform-aware shell selection and sandboxing."""
     resolved_settings = settings or load_settings()
@@ -97,13 +98,27 @@ async def create_shell_subprocess(
             except (TypeError, ValueError):
                 session = None
         if session is not None and session.is_running:
+            exec_kwargs: dict[str, Any] = {
+                "cwd": cwd,
+                "stdin": stdin,
+                "stdout": stdout,
+                "stderr": stderr,
+                "env": dict(env) if env is not None else None,
+            }
+            if timeout is not None:
+                import inspect
+
+                try:
+                    sig = inspect.signature(session.exec_command)
+                    if "timeout" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        exec_kwargs["timeout"] = timeout
+                except (TypeError, ValueError):
+                    pass
             return await session.exec_command(
                 command,
-                cwd=cwd,
-                stdin=stdin,
-                stdout=stdout,
-                stderr=stderr,
-                env=dict(env) if env is not None else None,
+                **exec_kwargs,
             )
         if explicit_e2b_workspace or (user_id is not None and thread_id and resolved_settings.sandbox.fail_if_unavailable):
             from openharness.sandbox import SandboxUnavailableError

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import re
 import time
 from pathlib import Path
 from typing import Iterable
@@ -57,6 +58,13 @@ class BashTool(BaseTool):
         guard_result = artifact_lookup_guard_result(context, arguments.command)
         if guard_result is not None:
             return guard_result
+        sleep_block = _preflight_subagent_sleep_command(arguments.command, context)
+        if sleep_block is not None:
+            return ToolResult(
+                output=sleep_block,
+                is_error=True,
+                metadata={"subagent_sleep_blocked": True},
+            )
         preflight_error = _preflight_interactive_command(arguments.command)
         if preflight_error is not None:
             return ToolResult(
@@ -91,6 +99,7 @@ class BashTool(BaseTool):
                 db_session=context.metadata.get("db_session"),
                 workspace_backend=context.metadata.get("workspace_backend"),
                 env=_build_forwarded_sandbox_env(context) if uses_e2b else None,
+                timeout=float(arguments.timeout_seconds),
             )
         except SandboxUnavailableError as exc:
             return ToolResult(output=str(exc), is_error=True)
@@ -422,6 +431,31 @@ def _format_timeout_output(output_buffer: bytearray, *, command: str, timeout_se
     if hint:
         parts.extend(["", hint])
     return "\n".join(parts)
+
+
+_SUBAGENT_SLEEP_RE = re.compile(
+    r"^\s*sleep\s+(?P<secs>\d+(?:\.\d+)?)\s*(?:[;|&]{1,2}\s*(?:echo\b.*|true\b|:)\s*)?$",
+    re.IGNORECASE,
+)
+
+
+def _preflight_subagent_sleep_command(command: str, context: ToolExecutionContext) -> str | None:
+    runtime = (context.metadata or {}).get("subagent_runtime")
+    if runtime is None or not hasattr(runtime, "has_running") or not runtime.has_running():
+        return None
+    match = _SUBAGENT_SLEEP_RE.match(str(command or ""))
+    if match is None:
+        return None
+    try:
+        secs = float(match.group("secs"))
+    except (TypeError, ValueError):
+        return None
+    if secs < 15.0:
+        return None
+    return (
+        "Do not use bash sleep to wait for running subagents. "
+        "Use wait_agent(timeout_seconds=...) or finish your turn to receive completion notifications automatically."
+    )
 
 
 def _preflight_interactive_command(command: str) -> str | None:

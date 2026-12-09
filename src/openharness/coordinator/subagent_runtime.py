@@ -862,12 +862,37 @@ class SubagentRuntime:
             cancellation_token=record.cancellation_token,
             inbox=record.inbox,
             auto_drain_subagents=True,
+            wrap_up_before_max_turns=2 if record.max_turns >= 6 else 0,
         )
 
         last_assistant_text = ""
         last_error: str | None = None
         terminal_status: SubagentStatus = "completed"
         tool_started_at: dict[str, float] = {}
+
+        def _recover_partial_output(error_text: str) -> str:
+            recovered = last_assistant_text.strip()
+            if not recovered:
+                for msg in reversed(record.history):
+                    if msg.role == "assistant" and msg.text.strip():
+                        recovered = msg.text.strip()
+                        break
+            if not recovered:
+                return f"Subagent failed: {error_text}"
+            if len(recovered) > 10_000:
+                recovered = (
+                    f"{recovered[:6000].rstrip()}\n\n"
+                    "...[middle partial output truncated]...\n\n"
+                    f"{recovered[-3500:].lstrip()}"
+                )
+            record.metadata["partial_output_recovered"] = True
+            return (
+                f"[PARTIAL OUTPUT RECOVERED BEFORE FAILURE: {error_text}]\n"
+                "Everything below is partial work recovered before the subagent stopped. "
+                f"Treat it as incomplete; you may use send_message(target_id='{record.agent_id}', ...) to continue.\n\n"
+                f"{recovered}"
+            )
+
         try:
             if record.external_cli:
                 # External CLI coding-agent adapter (`subagent-oar` pattern)
@@ -981,7 +1006,7 @@ class SubagentRuntime:
             elif last_error:
                 terminal_status = "failed"
                 record.error = last_error
-                record.output = last_assistant_text or last_error
+                record.output = _recover_partial_output(last_error)
             else:
                 terminal_status = "completed"
                 record.output = last_assistant_text or "(no output)"
@@ -1003,7 +1028,7 @@ class SubagentRuntime:
             log.exception("Subagent %s execution failed", record.agent_id)
             terminal_status = "failed"
             record.error = str(exc)
-            record.output = last_assistant_text or f"Subagent failed: {exc}"
+            record.output = _recover_partial_output(str(exc))
         finally:
             if watcher_task is not None and not watcher_task.done():
                 watcher_task.cancel()

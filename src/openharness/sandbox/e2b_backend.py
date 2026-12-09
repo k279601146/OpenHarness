@@ -64,6 +64,35 @@ def _extract_e2b_command_result(exc: Exception) -> Any | None:
     return None
 
 
+def _is_transient_e2b_error(exc: Exception, *, pre_exec_only: bool = False) -> bool:
+    """Return True when *exc* indicates a transient E2B/envd transport or gateway failure."""
+    name = type(exc).__name__.lower()
+    text = f"{name} {exc}".lower()
+    connectivity_markers = (
+        "sandboxunreachable",
+        "port is not open",
+        "envd",
+        "bad gateway",
+        "502",
+        "503",
+        "504",
+        "connecterror",
+        "connecttimeout",
+    )
+    if any(marker in text for marker in connectivity_markers):
+        return True
+    if not pre_exec_only:
+        transport_markers = (
+            "remoteprotocolerror",
+            "readerror",
+            "readtimeout",
+            "connection",
+            "ended before the stream completed",
+        )
+        return any(marker in text for marker in transport_markers)
+    return False
+
+
 def get_e2b_availability(settings: Settings) -> SandboxAvailability:
     """Check whether E2B can be used as a sandbox backend."""
     # Temporarily we might just pretend we use E2B if backend is 'e2b' or if we force it.
@@ -227,6 +256,25 @@ class E2BSandboxSession:
                 pass
             self._sandbox = None
 
+    async def _try_reconnect_after_transient(self, op_name: str, exc: Exception) -> bool:
+        """Attempt one sandbox reconnect after a transient E2B transport error."""
+        if not self.sandbox_id:
+            return False
+        logger.warning(
+            "Transient E2B error during %s (%s: %s); reconnecting sandbox %s...",
+            op_name,
+            type(exc).__name__,
+            exc,
+            self.sandbox_id,
+        )
+        await asyncio.sleep(0.5)
+        try:
+            await self.resume()
+            return self._sandbox is not None
+        except Exception as resume_exc:
+            logger.warning("E2B reconnect during %s failed: %s", op_name, resume_exc)
+            return False
+
     async def exec_command(
         self,
         command: str | list[str],
@@ -236,6 +284,7 @@ class E2BSandboxSession:
         stdout: int | None = None,
         stderr: int | None = None,
         env: dict[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         """在 沙箱容器内执行命令。
         通过包装返回一个类似 Process 的对象，使其能在现有使用 await process.communicate() 的逻辑中运行。
@@ -309,30 +358,45 @@ class E2BSandboxSession:
 
         sandbox_cwd = _normalize_e2b_cwd(cwd)
 
+        def _run_sync():
+            if timeout is not None:
+                try:
+                    return self._sandbox.commands.run(
+                        cmd_str,
+                        cwd=sandbox_cwd,
+                        envs=envs,
+                        timeout=timeout,
+                    )
+                except TypeError:
+                    pass
+            return self._sandbox.commands.run(
+                cmd_str,
+                cwd=sandbox_cwd,
+                envs=envs,
+            )
+
         # 兼容老框架中的 async. e2b python 可能是 sync 或者是 e2b-code-interpreter.
         # e2b 提供 AsyncSandbox 吗？如果是 sync 必须用 run_in_executor
         loop = asyncio.get_event_loop()
-        try:
-            result = await loop.run_in_executor(
-                None,
-                lambda: self._sandbox.commands.run(
-                    cmd_str,
-                    cwd=sandbox_cwd,
-                    envs=envs
-                )
-            )
-            return MockProcess(result)
-        except Exception as e:
-            # 检查是否是 E2B 的命令退出异常 (exit_code != 0)
-            # 这种异常不应该抛给上层杀死进程，而应该作为 ToolResult 返回给 Agent 反思
-            command_result = _extract_e2b_command_result(e)
-            if command_result is not None:
-                returncode = _command_result_attr(command_result, "exit_code", "returncode", default="unknown")
-                logger.warning(f"E2B command failed (exit code {returncode}), returning process result")
-                return MockProcess(command_result)
-            
-            logger.error(f"E2B system level error: {e}")
-            raise SandboxUnavailableError(f"E2B integration error: {e}")
+        for attempt in range(2):
+            try:
+                result = await loop.run_in_executor(None, _run_sync)
+                return MockProcess(result)
+            except Exception as e:
+                # 检查是否是 E2B 的命令退出异常 (exit_code != 0)
+                # 这种异常不应该抛给上层杀死进程，而应该作为 ToolResult 返回给 Agent 反思
+                command_result = _extract_e2b_command_result(e)
+                if command_result is not None:
+                    returncode = _command_result_attr(command_result, "exit_code", "returncode", default="unknown")
+                    logger.warning(f"E2B command failed (exit code {returncode}), returning process result")
+                    return MockProcess(command_result)
+
+                if attempt == 0 and _is_transient_e2b_error(e, pre_exec_only=True):
+                    if await self._try_reconnect_after_transient("exec_command", e):
+                        continue
+
+                logger.error(f"E2B system level error: {e}")
+                raise SandboxUnavailableError(f"E2B integration error: {e}")
 
     def get_download_url(self, container_path: str, use_signature_expiration: int = 3600) -> str | None:
         """获取沙箱内指定路径的直接下载链接（若沙箱实例支持）"""
@@ -398,32 +462,59 @@ class E2BSandboxSession:
                 )
 
         # 2. 回退机制：E2B files.read()
-        try:
-            # E2B sandbox.files.read() 返回的可能是字节或字符串
-            content = await loop.run_in_executor(
-                None,
-                lambda: self._sandbox.files.read(container_path, format="bytes")
-            )
-            # format="bytes" 保证返回 bytearray，直接返回即可
-            return bytes(content) if isinstance(content, (bytearray, memoryview)) else content
-        except Exception as e:
-            logger.error(f"Failed to read file {container_path} from E2B: {e}")
-            raise SandboxUnavailableError(f"Failed to read file: {e}")
+        for attempt in range(2):
+            try:
+                # E2B sandbox.files.read() 返回的可能是字节或字符串
+                content = await loop.run_in_executor(
+                    None,
+                    lambda: self._sandbox.files.read(container_path, format="bytes")
+                )
+                # format="bytes" 保证返回 bytearray，直接返回即可
+                return bytes(content) if isinstance(content, (bytearray, memoryview)) else content
+            except Exception as e:
+                if attempt == 0 and _is_transient_e2b_error(e, pre_exec_only=False):
+                    if await self._try_reconnect_after_transient("read_file_binary", e):
+                        continue
+                logger.error(f"Failed to read file {container_path} from E2B: {e}")
+                raise SandboxUnavailableError(f"Failed to read file: {e}")
         
     async def write_file(self, container_path: str, content: str) -> None:
         if not self._sandbox:
             raise SandboxUnavailableError()
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, lambda: self._sandbox.files.write(container_path, content))
+        for attempt in range(2):
+            try:
+                await loop.run_in_executor(None, lambda: self._sandbox.files.write(container_path, content))
+                return
+            except Exception as e:
+                if attempt == 0 and _is_transient_e2b_error(e, pre_exec_only=False):
+                    if await self._try_reconnect_after_transient("write_file", e):
+                        continue
+                raise
 
     async def write_file_binary(self, container_path: str, content: bytes) -> None:
         if not self._sandbox:
             raise SandboxUnavailableError()
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, lambda: self._sandbox.files.write(container_path, content))
+        for attempt in range(2):
+            try:
+                await loop.run_in_executor(None, lambda: self._sandbox.files.write(container_path, content))
+                return
+            except Exception as e:
+                if attempt == 0 and _is_transient_e2b_error(e, pre_exec_only=False):
+                    if await self._try_reconnect_after_transient("write_file_binary", e):
+                        continue
+                raise
         
     async def list_dir(self, container_path: str):
         if not self._sandbox:
             raise SandboxUnavailableError()
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, lambda: self._sandbox.files.list(container_path))
+        for attempt in range(2):
+            try:
+                return await loop.run_in_executor(None, lambda: self._sandbox.files.list(container_path))
+            except Exception as e:
+                if attempt == 0 and _is_transient_e2b_error(e, pre_exec_only=False):
+                    if await self._try_reconnect_after_transient("list_dir", e):
+                        continue
+                raise

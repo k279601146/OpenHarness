@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import collections
+import datetime
+import html
 import inspect
+import itertools
 import json
 import math
 import operator
 import re
+import statistics
 import time
+import urllib.parse
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -312,6 +318,27 @@ _SAFE_COLLECTION_METHODS: dict[type, frozenset[str]] = {
 _SAFE_REGEX_MATCH_ATTRS = frozenset({"group", "groups", "groupdict", "span", "start", "end"})
 _SAFE_REGEX_PATTERN_ATTRS = frozenset({"search", "match", "fullmatch", "findall", "finditer", "sub", "split", "pattern"})
 _SAFE_PTC_RESULT_ATTRS = frozenset({"tool_name", "output", "is_error", "metadata", "structured_data", "data", "json", "lines"})
+_SAFE_TYPE_ATTRS: dict[Any, frozenset[str]] = {
+    datetime.datetime: frozenset({"now", "utcnow", "fromisoformat", "strptime", "fromtimestamp"}),
+    datetime.date: frozenset({"today", "fromisoformat"}),
+    datetime.timezone: frozenset({"utc"}),
+}
+_SAFE_STDLIB_INSTANCE_ATTRS: tuple[tuple[type | tuple[type, ...], frozenset[str]], ...] = (
+    (
+        (urllib.parse.ParseResult, urllib.parse.SplitResult),
+        frozenset({"scheme", "netloc", "path", "params", "query", "fragment", "hostname", "port", "geturl", "count", "index"}),
+    ),
+    (
+        collections.Counter,
+        _SAFE_COLLECTION_METHODS[dict] | frozenset({"most_common", "elements", "total", "subtract"}),
+    ),
+    (
+        (datetime.datetime, datetime.date),
+        frozenset({"year", "month", "day", "hour", "minute", "second", "microsecond", "tzinfo", "isoformat", "strftime", "date", "time", "timestamp", "weekday", "isoweekday", "replace", "astimezone"}),
+    ),
+    (datetime.timedelta, frozenset({"days", "seconds", "microseconds", "total_seconds"})),
+    (datetime.timezone, frozenset({"utcoffset", "tzname"})),
+)
 
 _BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
     ast.Add: operator.add,
@@ -335,7 +362,20 @@ _UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
     ast.Invert: operator.invert,
 }
 
-_ALLOWED_IMPORTS = frozenset({"json", "re", "math", "asyncio"})
+_ALLOWED_IMPORTS = frozenset(
+    {
+        "json",
+        "re",
+        "math",
+        "asyncio",
+        "collections",
+        "itertools",
+        "datetime",
+        "statistics",
+        "html",
+        "urllib.parse",
+    }
+)
 
 _SCOPED_REPL_STATES: dict[str, dict[str, Any]] = {}
 
@@ -422,6 +462,69 @@ def _safe_builtins(
         },
     )
     asyncio_proxy = _SafeModuleProxy("asyncio", {"gather": gather_fn, "sleep": sleep_fn})
+    collections_proxy = _SafeModuleProxy(
+        "collections",
+        {
+            "Counter": collections.Counter,
+            "defaultdict": collections.defaultdict,
+            "OrderedDict": collections.OrderedDict,
+        },
+    )
+    itertools_proxy = _SafeModuleProxy(
+        "itertools",
+        {
+            "islice": itertools.islice,
+            "chain": itertools.chain,
+            "groupby": itertools.groupby,
+            "product": itertools.product,
+            "combinations": itertools.combinations,
+            "permutations": itertools.permutations,
+        },
+    )
+    datetime_proxy = _SafeModuleProxy(
+        "datetime",
+        {
+            "date": datetime.date,
+            "datetime": datetime.datetime,
+            "timedelta": datetime.timedelta,
+            "timezone": datetime.timezone,
+        },
+    )
+    statistics_proxy = _SafeModuleProxy(
+        "statistics",
+        {
+            "mean": statistics.mean,
+            "median": statistics.median,
+            "stdev": statistics.stdev,
+            "pstdev": statistics.pstdev,
+            "variance": statistics.variance,
+        },
+    )
+    html_proxy = _SafeModuleProxy(
+        "html",
+        {
+            "escape": html.escape,
+            "unescape": html.unescape,
+        },
+    )
+    urllib_parse_proxy = _SafeModuleProxy(
+        "urllib.parse",
+        {
+            "quote": urllib.parse.quote,
+            "quote_plus": urllib.parse.quote_plus,
+            "unquote": urllib.parse.unquote,
+            "unquote_plus": urllib.parse.unquote_plus,
+            "urlencode": urllib.parse.urlencode,
+            "urlparse": urllib.parse.urlparse,
+            "urlunparse": urllib.parse.urlunparse,
+            "urlsplit": urllib.parse.urlsplit,
+            "urlunsplit": urllib.parse.urlunsplit,
+            "urljoin": urllib.parse.urljoin,
+            "parse_qs": urllib.parse.parse_qs,
+            "parse_qsl": urllib.parse.parse_qsl,
+        },
+    )
+    urllib_proxy = _SafeModuleProxy("urllib", {"parse": urllib_parse_proxy})
 
     def _safe_print(*args: Any, sep: str = " ", end: str = "\n") -> None:
         chunk = sep.join(str(arg) for arg in args) + end
@@ -455,6 +558,13 @@ def _safe_builtins(
         "json": json_proxy,
         "re": re_proxy,
         "math": math_proxy,
+        "collections": collections_proxy,
+        "itertools": itertools_proxy,
+        "datetime": datetime_proxy,
+        "statistics": statistics_proxy,
+        "html": html_proxy,
+        "urllib": urllib_proxy,
+        "urllib.parse": urllib_parse_proxy,
         "print": _safe_print,
         "len": len,
         "range": range,
@@ -507,14 +617,16 @@ def _validate_ast(tree: ast.AST) -> None:
             raise PermissionError(f"Access to private/dunder identifier '{node.id}' is denied")
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root = alias.name.split(".", 1)[0]
-                if root not in _ALLOWED_IMPORTS:
+                name = alias.name
+                root = name.split(".", 1)[0]
+                if name not in _ALLOWED_IMPORTS and root not in _ALLOWED_IMPORTS:
                     raise PermissionError(
                         f"Import '{alias.name}' is not permitted in run_code (allowed: {sorted(_ALLOWED_IMPORTS)})"
                     )
         if isinstance(node, ast.ImportFrom):
-            mod = (node.module or "").split(".", 1)[0]
-            if node.level or mod not in _ALLOWED_IMPORTS:
+            full_mod = node.module or ""
+            root_mod = full_mod.split(".", 1)[0]
+            if node.level or (full_mod not in _ALLOWED_IMPORTS and root_mod not in _ALLOWED_IMPORTS):
                 raise PermissionError(
                     f"Import from '{node.module}' is not permitted in run_code (allowed: {sorted(_ALLOWED_IMPORTS)})"
                 )
@@ -566,6 +678,15 @@ class _SafeAsyncInterpreter:
             if attr not in _SAFE_REGEX_PATTERN_ATTRS:
                 raise AttributeError(f"Pattern has no allowed attribute '{attr}'")
             return getattr(obj, attr)
+        if isinstance(obj, type) and obj in _SAFE_TYPE_ATTRS:
+            if attr not in _SAFE_TYPE_ATTRS[obj]:
+                raise AttributeError(f"Attribute '{attr}' on {obj.__name__} is not permitted in run_code")
+            return getattr(obj, attr)
+        for cls_or_tuple, allowed in _SAFE_STDLIB_INSTANCE_ATTRS:
+            if isinstance(obj, cls_or_tuple):
+                if attr not in allowed:
+                    raise AttributeError(f"'{type(obj).__name__}' attribute '{attr}' is not allowed in run_code")
+                return getattr(obj, attr)
         for cls, allowed in _SAFE_COLLECTION_METHODS.items():
             if isinstance(obj, cls):
                 if attr not in allowed:
@@ -715,13 +836,16 @@ class _SafeAsyncInterpreter:
             return
         if isinstance(stmt, ast.Import):
             for alias in stmt.names:
-                root = alias.name.split(".", 1)[0]
-                bind = alias.asname or root
-                scope.set(bind, self.module_proxies[root])
+                if alias.name in self.module_proxies and alias.asname:
+                    scope.set(alias.asname, self.module_proxies[alias.name])
+                else:
+                    root = alias.name.split(".", 1)[0]
+                    bind = alias.asname or root
+                    scope.set(bind, self.module_proxies[root])
             return
         if isinstance(stmt, ast.ImportFrom):
-            mod = (stmt.module or "").split(".", 1)[0]
-            proxy = self.module_proxies[mod]
+            full_mod = stmt.module or ""
+            proxy = self.module_proxies.get(full_mod) or self.module_proxies[full_mod.split(".", 1)[0]]
             for alias in stmt.names:
                 if alias.name == "*":
                     raise PermissionError("Wildcard imports are not supported in run_code")
@@ -1221,7 +1345,8 @@ class RunCodeTool(BaseTool):
         "with loops, conditionals, `await gather(...)`, filtering, and aggregation, returning only "
         "the distilled result to your context window. "
         "Inside the script: use `await tools.<tool_name>(**kwargs)` or `await call_tool(name, args)` "
-        "and `await gather(...)` / `json` / `re` / `math` / `print(...)`. "
+        "and `await gather(...)` / `json` / `re` / `math` / `urllib.parse` / `collections` / "
+        "`itertools` / `datetime` / `statistics` / `html` / `print(...)`. "
         "Every nested tool call runs through normal OpenHarness validation, permissions, and workspace guards."
     )
     input_model = RunCodeInput
@@ -1365,7 +1490,19 @@ class RunCodeTool(BaseTool):
 
         module_proxies = {
             name: builtins_ns[name]
-            for name in ("json", "re", "math", "asyncio")
+            for name in (
+                "json",
+                "re",
+                "math",
+                "asyncio",
+                "collections",
+                "itertools",
+                "datetime",
+                "statistics",
+                "html",
+                "urllib",
+                "urllib.parse",
+            )
         }
         interpreter = _SafeAsyncInterpreter(
             globals_dict=builtins_ns,
